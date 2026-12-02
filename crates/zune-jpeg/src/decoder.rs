@@ -377,7 +377,6 @@ pub struct JpegDecoder<T> {
     /// **The callee must uphold a contract**. See [`choose_idct_4x4_func`].
     pub(crate) idct_4x4_func:    IDCTPtr,
     pub(crate) idct_1x1_func:    IDCTPtr,
-    #[cfg(test)]
     // Color convert function which acts on 16 YCbCr values
     pub(crate) color_convert_16: ColorConvert16,
     pub(crate) z_order:          [usize; MAX_COMPONENTS],
@@ -2266,7 +2265,6 @@ where
             idct_func:                   choose_idct_func(&options),
             idct_4x4_func:               choose_idct_4x4_func(&options),
             idct_1x1_func:               choose_idct_1x1_func(&options),
-            #[cfg(test)]
             color_convert_16:            color_convert,
             input_colorspace:            ColorSpace::YCbCr,
             adobe_transform:             None,
