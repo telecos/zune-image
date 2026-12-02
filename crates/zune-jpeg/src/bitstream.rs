@@ -84,20 +84,19 @@ macro_rules! decode_huff {
             }
 
             if code_length == 17{
-                // symbol could not be decoded.
-                //
-                // We may think, lets fake zeroes, noo
-                // panic, because Huffman codes are sensitive, probably everything
-                // after this will be corrupt, so no need to continue.
-                // panic!("Bad Huffman code length");
-                return Err(DecodeErrors::FormatStatic("Bad Huffman Code Corrupt JPEG"))
+                if $stream.strict {
+                    return Err(DecodeErrors::FormatStatic("Bad Huffman Code Corrupt JPEG"));
+                }
+                // The sequential recovery rule consumes the invalid 17-bit
+                // code and substitutes a zero symbol, not the rest of the scan.
+                $symbol = 0;
+            } else {
+                $symbol >>= (16-code_length);
+                ($symbol) = i32::from(
+                    ($table).values
+                        [(($symbol + ($table).offset[code_length as usize]) & 0xFF) as usize],
+                );
             }
-
-            $symbol >>= (16-code_length);
-            ($symbol) = i32::from(
-                ($table).values
-                    [(($symbol + ($table).offset[code_length as usize]) & 0xFF) as usize],
-            );
         }
         if code_length> i32::from(($stream).bits_left){
             return Err(DecodeErrors::Format(format!("Code length {code_length}  more than bits left {}",($stream).bits_left)))
@@ -150,6 +149,8 @@ pub(crate) trait BitStream {
     type ACEntropyTable;
 
     fn new() -> Self;
+
+    fn begin_mcu(&mut self) {}
 
     /// Create a new Bitstream for progressive decoding
     fn new_progressive(al: u8, spec_start: u8, spec_end: u8) -> Self;
@@ -345,6 +346,8 @@ pub(crate) struct BitStreamHuffman {
     seen_eoi:            bool,
     /// Strict mode, see [`BitStream::set_strict`].
     strict:              bool,
+    // Latched at the MCU boundary, not between components of the same MCU.
+    skip_mcu:            bool,
 }
 
 impl BitStreamHuffman {
@@ -461,7 +464,10 @@ impl BitStreamHuffman {
         ac_table: &HuffmanTable, qt_table: &[i32; DCT_BLOCK], block: &mut [i32; 64],
         dc_prediction: &mut i32
     ) -> Result<u16, DecodeErrors> {
-        if self.bits_left < 1 && self.marker.is_some() {
+        if self.skip_mcu {
+            return Ok(0);
+        }
+        if self.strict && self.bits_left < 1 && self.marker.is_some() {
             return Err(DecodeErrors::Format(
                 "No more bytes left in stream before marker".to_string()
             ));
@@ -516,6 +522,9 @@ impl BitStreamHuffman {
                     pos += 1;
                     last_nz = pos;
                 } else if r != 15 {
+                    if self.strict && self.marker_padding_consumed {
+                        return Err(DecodeErrors::FormatStatic("Premature marker in JPEG scan"));
+                    }
                     return Ok(last_nz as u16);
                 } else {
                     pos += 16;
@@ -523,6 +532,9 @@ impl BitStreamHuffman {
             }
         }
 
+        if self.strict && self.marker_padding_consumed {
+            return Err(DecodeErrors::FormatStatic("Premature marker in JPEG scan"));
+        }
         Ok(last_nz.min(64) as u16)
     }
 
@@ -823,6 +835,7 @@ impl BitStream for BitStreamHuffman {
             stuffed_past_end:    false,
             seen_eoi:            false,
             strict:              false,
+            skip_mcu:            false,
         }
     }
 
@@ -848,11 +861,16 @@ impl BitStream for BitStreamHuffman {
             stuffed_past_end:    false,
             seen_eoi:            false,
             strict:              false,
+            skip_mcu:            false,
         }
     }
 
     fn set_strict(&mut self, strict: bool) {
         self.strict = strict;
+    }
+
+    fn begin_mcu(&mut self) {
+        self.skip_mcu = self.marker_padding_consumed && !self.strict;
     }
 
     #[inline(always)]
@@ -1035,7 +1053,8 @@ impl BitStream for BitStreamHuffman {
     where
         T: ZByteReaderTrait
     {
-        if self.marker.is_some()
+        if self.skip_mcu
+            || self.marker.is_some()
             || self.seen_eoi
             || self.overread_by > 0
             || self.marker_bits.is_some()
@@ -1331,6 +1350,9 @@ impl BitStream for BitStreamHuffman {
         let (mut symbol, mut r, mut fast_ac);
         // Decode AC coefficients
         let mut pos: usize = 1;
+        if self.skip_mcu {
+            return Ok(0);
+        }
 
         // decode DC, dc prediction will contain the value
         self.discard_dc(reader, dc_table)?;
@@ -1344,8 +1366,7 @@ impl BitStream for BitStreamHuffman {
             if fast_ac != 0 {
                 //  FAST AC path
                 pos += ((fast_ac >> 4) & 15) as usize; // run
-
-                // nothing is written, but strict mode must reject the same streams
+                                                       // nothing is written, but strict mode must reject the same streams
                 self.ac_position(pos)?;
                 self.drop_bits((fast_ac & 15) as u8);
                 pos += 1;
@@ -1363,6 +1384,9 @@ impl BitStream for BitStreamHuffman {
 
                     pos += 1;
                 } else if r != 15 {
+                    if self.strict && self.marker_padding_consumed {
+                        return Err(DecodeErrors::FormatStatic("Premature marker in JPEG scan"));
+                    }
                     return Ok(pos as u16);
                 } else {
                     pos += 16;
@@ -1370,6 +1394,9 @@ impl BitStream for BitStreamHuffman {
             }
         }
 
+        if self.strict && self.marker_padding_consumed {
+            return Err(DecodeErrors::FormatStatic("Premature marker in JPEG scan"));
+        }
         return Ok(64);
     }
 
@@ -1644,6 +1671,7 @@ impl BitStream for BitStreamHuffman {
         self.eob_run = 0;
         // the zeros went with the buffer
         self.zeros_past_end = 0;
+        self.skip_mcu = false;
     }
 }
 
