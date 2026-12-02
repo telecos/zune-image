@@ -284,7 +284,6 @@ fn color_convert_ycck_to_cmyk(
         padded_width,
         ColorSpace::RGB,
         color_convert_16,
-        None,
         &mut rgb
     );
     for ((pix_w, rgb_w), k_w) in output

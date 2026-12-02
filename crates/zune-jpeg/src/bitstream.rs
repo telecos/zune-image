@@ -1793,11 +1793,15 @@ mod marker_padding_tests {
             for bits_left in [5, 31, 32, 33, 63] {
                 let mut results = Vec::new();
                 for fast in [true, false] {
-                    let mut dc = HuffmanTable::new(&dc_codes, [0; 256], true, false).unwrap();
-                    let mut ac = HuffmanTable::new(&ac_codes, ac_values, false, false).unwrap();
+                    let mut dc = alloc::sync::Arc::new(
+                        HuffmanTable::new(&dc_codes, [0; 256], true, false).unwrap()
+                    );
+                    let mut ac_raw =
+                        HuffmanTable::new(&ac_codes, ac_values, false, false).unwrap();
                     if !fast {
-                        ac.ac_lookup.as_mut().unwrap().fill(0);
+                        ac_raw.ac_lookup.as_mut().unwrap().fill(0);
                     }
+                    let mut ac = alloc::sync::Arc::new(ac_raw);
                     let bytes = [0xFF, 0x00, 0xFF, 0xD9];
                     let mut reader = ZReader::new(ZCursor::new(&bytes));
                     let mut stream = BitStreamHuffman::new();

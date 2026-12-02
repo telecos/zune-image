@@ -573,10 +573,15 @@ mod tests {
                 .row
                 .is_none());
             let enabled = DecoderOptions::default();
-            #[cfg(not(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64"))))]
-            let expected = false;
+            #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+            let expected = enabled.use_neon();
             #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
             let expected = enabled.use_avx2();
+            #[cfg(not(any(
+                all(feature = "neon", target_arch = "aarch64"),
+                all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64"))
+            )))]
+            let expected = false;
             assert_eq!(
                 choose_ycbcr_to_rgb_convert_func(format, &enabled)
                     .unwrap()

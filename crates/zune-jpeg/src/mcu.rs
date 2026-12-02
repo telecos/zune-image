@@ -1563,9 +1563,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 if err.is_recoverable_eof() {
                                     return Err(err);
                                 }
+                                if matches!(stream.marker(), Some(Marker::UNKNOWN(_))) {
+                                    return Err(err);
+                                }
                                 if self.stream.eof()? {
                                     return Err(DecodeErrors::ExhaustedData);
                                 }
+                                self.baseline_corrupt = true;
                                 return if self.options.strict_mode() {
                                     Err(err)
                                 } else {
@@ -1582,6 +1586,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     let idct_position = blk.row_base + j * blk.col_step + blk.col_base;
                     let idct_pos = component.raw_coeff.get_mut(idct_position..).unwrap();
                     let stride = blk.stride;
+
+                    #[cfg(test)]
+                    {
+                        self.idct_calls += 1;
+                    }
 
                     if len <= 1 {
                         #[cfg(all(feature = "neon", target_arch = "aarch64"))]
@@ -1839,6 +1848,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
                             let idct_pos = component.raw_coeff.get_mut(idct_position..).unwrap();
                             let stride = component.width_stride;
+
+                            #[cfg(test)]
+                            {
+                                self.idct_calls += 1;
+                            }
 
                             if len <= 1 {
                                 #[cfg(all(feature = "neon", target_arch = "aarch64"))]
