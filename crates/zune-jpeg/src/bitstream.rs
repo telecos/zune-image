@@ -221,7 +221,7 @@ pub(crate) trait BitStream {
 
     fn decode_prog_dc_first<T>(
         &mut self, reader: &mut ZReader<T>, dc_table: &mut Self::DCEntropyTable, block: &mut i16,
-        dc_prediction: &mut i32, last_dc_diff: &mut i32
+        dc_prediction: &mut i32, last_dc_diff: &mut i32, suspend_at_eof: bool
     ) -> Result<(), DecodeErrors>
     where
         T: ZByteReaderTrait;
@@ -424,55 +424,6 @@ impl BitStreamHuffman {
         }
     }
 
-    #[inline(always)]
-    fn refill_byte<T: ZByteReaderTrait>(
-        &mut self, reader: &mut ZReader<T>
-    ) -> Result<bool, DecodeErrors> {
-        let past_end = reader.eof()?;
-        let byte = u64::from(reader.read_u8());
-        self.overread_by += usize::from(reader.eof()?);
-        self.zeros_past_end += 8 * usize::from(past_end);
-        self.buffer = (self.buffer << 8) | byte;
-        self.bits_left += 8;
-        if byte == 0xff {
-            let stuffed_past_end = reader.eof()?;
-            let mut next_byte = u64::from(reader.read_u8());
-            self.stuffed_past_end |= stuffed_past_end;
-            while next_byte == 0xff {
-                let more_past_end = reader.eof()?;
-                next_byte = u64::from(reader.read_u8());
-                self.stuffed_past_end |= more_past_end;
-            }
-            if next_byte == 0x00 {
-                self.overread_by += usize::from(reader.eof()?);
-            }
-            if next_byte != 0x00 {
-                self.buffer >>= 8;
-                self.bits_left -= 8;
-                if self.bits_left != 0 {
-                    self.aligned_buffer = self.buffer << (64 - self.bits_left);
-                } else {
-                    self.aligned_buffer = 0;
-                }
-                let marker = Marker::from_u8(next_byte as u8);
-                self.marker = marker;
-                self.marker_bits = Some(self.bits_left);
-                if let Some(Marker::UNKNOWN(_)) = marker {
-                    return Err(DecodeErrors::Format(
-                        "Unknown marker in bit stream".to_string()
-                    ));
-                }
-                if next_byte == 0xD9 {
-                    self.buffer <<= 8;
-                    self.bits_left += 8;
-                    self.aligned_buffer = self.buffer << (64 - self.bits_left);
-                }
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     #[cold]
     #[inline(never)]
     fn refill_slow_from_fast<T: ZByteReaderTrait>(
@@ -482,7 +433,7 @@ impl BitStreamHuffman {
             reader.rewind(rewind_bytes)?;
         }
         for _ in 0..4 {
-            if !self.refill_byte(reader)? {
+            if !self.refill_byte::<T, false>(reader)? {
                 return Ok(false);
             }
         }
@@ -575,7 +526,6 @@ impl BitStreamHuffman {
         Ok(last_nz.min(64) as u16)
     }
 
-
     /// Decode the DC coefficient in a MCU block.
     ///
     /// The decoded coefficient is written to `dc_prediction`
@@ -590,7 +540,7 @@ impl BitStreamHuffman {
         &mut self, reader: &mut ZReader<T>, dc_table: &HuffmanTable, dc_prediction: &mut i32
     ) -> Result<bool, DecodeErrors>
     where
-    T: ZByteReaderTrait
+        T: ZByteReaderTrait
     {
         let (mut symbol, r);
 
@@ -619,7 +569,7 @@ impl BitStreamHuffman {
         &mut self, reader: &mut ZReader<T>, dc_table: &HuffmanTable
     ) -> Result<bool, DecodeErrors>
     where
-    T: ZByteReaderTrait
+        T: ZByteReaderTrait
     {
         let mut symbol;
 
@@ -637,6 +587,136 @@ impl BitStreamHuffman {
         }
 
         return Ok(true);
+    }
+}
+
+impl BitStreamHuffman {
+    #[inline(always)]
+    fn refill_byte<T: ZByteReaderTrait, const SUSPEND: bool>(
+        &mut self, reader: &mut ZReader<T>
+    ) -> Result<bool, DecodeErrors> {
+        let read_byte = |reader: &mut ZReader<T>| -> Result<u64, DecodeErrors> {
+            if SUSPEND && reader.eof()? {
+                return Err(DecodeErrors::ExhaustedData);
+            }
+            Ok(u64::from(reader.read_u8()))
+        };
+        let past_end = reader.eof()?;
+        let byte = read_byte(reader)?;
+        self.overread_by += usize::from(reader.eof()?);
+        self.zeros_past_end += 8 * usize::from(past_end);
+        self.buffer = (self.buffer << 8) | byte;
+        self.bits_left += 8;
+        if byte == 0xff {
+            let stuffed_past_end = reader.eof()?;
+            let mut next_byte = read_byte(reader)?;
+            self.stuffed_past_end |= stuffed_past_end;
+            while next_byte == 0xff {
+                let more_past_end = reader.eof()?;
+                next_byte = read_byte(reader)?;
+                self.stuffed_past_end |= more_past_end;
+            }
+            if next_byte == 0 {
+                self.overread_by += usize::from(reader.eof()?);
+            }
+            if next_byte != 0 {
+                self.buffer >>= 8;
+                self.bits_left -= 8;
+                if self.bits_left != 0 {
+                    self.aligned_buffer = self.buffer << (64 - self.bits_left);
+                }
+                let marker = Marker::from_u8(next_byte as u8);
+                self.marker = marker;
+                self.marker_bits = Some(self.bits_left);
+                if let Some(Marker::UNKNOWN(_)) = marker {
+                    return Err(DecodeErrors::Format(
+                        "Unknown marker in bit stream".to_string()
+                    ));
+                }
+                if next_byte == 0xd9 {
+                    self.buffer <<= 8;
+                    self.bits_left += 8;
+                    self.aligned_buffer = self.buffer << (64 - self.bits_left);
+                }
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn refill_progressive_dc<T: ZByteReaderTrait>(
+        &mut self, reader: &mut ZReader<T>
+    ) -> Result<(), DecodeErrors> {
+        if self.marker.is_some() || self.seen_eoi {
+            self.refill(reader)?;
+            return Ok(());
+        }
+        // Match libjpeg-turbo's native word-sized refill frontier, not the
+        // width of our accumulator. At physical EOF a partial refill can
+        // leave this local bitstream changed; the caller drops it and retries
+        // from the decoder's scan checkpoint.
+        let minimum_bits = (usize::BITS - 7) as u8;
+        while self.bits_left < minimum_bits {
+            if !self.refill_byte::<T, true>(reader)? {
+                break;
+            }
+        }
+        if self.bits_left < 8 {
+            self.refill(reader)?;
+        }
+        self.aligned_buffer = self.buffer << (64 - self.bits_left);
+        Ok(())
+    }
+
+    fn decode_progressive_dc<T: ZByteReaderTrait>(
+        &mut self, reader: &mut ZReader<T>, table: &HuffmanTable
+    ) -> Result<i32, DecodeErrors> {
+        // A suspending source cannot commit a partial refill. Use the native
+        // eight-bit lookup and word-sized prefetch before publishing a DC.
+        if self.bits_left < 8 {
+            self.refill_progressive_dc(reader)?;
+        }
+        let mut entry = table.lookup[self.peek_bits::<HUFF_LOOKAHEAD>() as usize];
+        let mut length = entry >> HUFF_LOOKAHEAD;
+        if length > 8 && self.bits_left < HUFF_LOOKAHEAD {
+            self.refill_progressive_dc(reader)?;
+            entry = table.lookup[self.peek_bits::<HUFF_LOOKAHEAD>() as usize];
+            length = entry >> HUFF_LOOKAHEAD;
+        }
+        let mut symbol = entry & ((1 << HUFF_LOOKAHEAD) - 1);
+        if length > i32::from(HUFF_LOOKAHEAD) {
+            while length < 17 {
+                if i32::from(self.bits_left) < length {
+                    self.refill_progressive_dc(reader)?;
+                }
+                let code = self.peek_bits::<16>() as i32;
+                if code < table.maxcode[length as usize] {
+                    symbol = i32::from(
+                        table.values[(((code >> (16 - length)) + table.offset[length as usize])
+                            & 0xff) as usize]
+                    );
+                    break;
+                }
+                length += 1;
+            }
+            if length == 17 {
+                if self.strict {
+                    return Err(DecodeErrors::FormatStatic("Bad Huffman Code Corrupt JPEG"));
+                }
+                symbol = 0;
+            }
+        }
+        if i32::from(self.bits_left) < length {
+            self.refill_progressive_dc(reader)?;
+        }
+        self.drop_bits(length as u8);
+        if symbol == 0 {
+            return Ok(0);
+        }
+        if self.bits_left < symbol as u8 {
+            self.refill_progressive_dc(reader)?;
+        }
+        Ok(huff_extend(self.get_bits(symbol as u8), symbol))
     }
 }
 
@@ -820,18 +900,18 @@ impl BitStream for BitStreamHuffman {
     #[inline(always)]
     fn save_state(&self) -> HuffmanBitstreamState {
         HuffmanBitstreamState {
-            buffer:         self.buffer,
-            aligned_buffer: self.aligned_buffer,
-            bits_left:      self.bits_left,
-            marker:         self.marker,
-            marker_bits:    self.marker_bits,
+            buffer:                  self.buffer,
+            aligned_buffer:          self.aligned_buffer,
+            bits_left:               self.bits_left,
+            marker:                  self.marker,
+            marker_bits:             self.marker_bits,
             marker_padding_consumed: self.marker_padding_consumed,
-            overread_by:      self.overread_by,
-            zeros_past_end:   self.zeros_past_end,
-            exhausted:        self.exhausted,
-            stuffed_past_end: self.stuffed_past_end,
-            seen_eoi:       self.seen_eoi,
-            eob_run:        self.eob_run
+            overread_by:             self.overread_by,
+            zeros_past_end:          self.zeros_past_end,
+            exhausted:               self.exhausted,
+            stuffed_past_end:        self.stuffed_past_end,
+            seen_eoi:                self.seen_eoi,
+            eob_run:                 self.eob_run
         }
     }
 
@@ -862,7 +942,7 @@ impl BitStream for BitStreamHuffman {
             BitstreamStateSnapshot::Huffman(s) => self.restore_state(s),
             BitstreamStateSnapshot::None => {}
             #[cfg(feature = "arith")]
-            _ => unreachable!("Huffman stream given arithmetic snapshot"),
+            _ => unreachable!("Huffman stream given arithmetic snapshot")
         }
     }
 
@@ -926,10 +1006,8 @@ impl BitStream for BitStreamHuffman {
 
                 reader.rewind(4)?;
             }
-            // 4 refills, if all succeed the stream should contain enough bits to decode a
-            // value
             for _ in 0..4 {
-                if !self.refill_byte(reader)? {
+                if !self.refill_byte::<T, false>(reader)? {
                     return Ok(false);
                 }
             }
@@ -1300,12 +1378,17 @@ impl BitStream for BitStreamHuffman {
     #[inline]
     fn decode_prog_dc_first<T>(
         &mut self, reader: &mut ZReader<T>, dc_table: &mut Arc<HuffmanTable>, block: &mut i16,
-        dc_prediction: &mut i32, _last_dc_diff: &mut i32
+        dc_prediction: &mut i32, _last_dc_diff: &mut i32, suspend_at_eof: bool
     ) -> Result<(), DecodeErrors>
     where
         T: ZByteReaderTrait
     {
-        self.decode_dc(reader, dc_table, dc_prediction)?;
+        if suspend_at_eof {
+            *dc_prediction =
+                dc_prediction.wrapping_add(self.decode_progressive_dc(reader, dc_table)?);
+        } else {
+            self.decode_dc(reader, dc_table, dc_prediction)?;
+        }
         *block = (*dc_prediction as i16).wrapping_mul(self.successive_low_mask);
         return Ok(());
     }
