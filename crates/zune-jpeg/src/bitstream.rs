@@ -928,20 +928,24 @@ impl BitStream for BitStreamHuffman {
         self.strict = strict;
     }
 
+    #[inline(always)]
     fn begin_mcu(&mut self) {
         self.skip_mcu =
             self.baseline && (self.insufficient_data || self.marker_padding_consumed) && !self.strict;
     }
 
+    #[inline(always)]
     fn has_corrupt_data(&self) -> bool {
         self.corrupt_data || self.marker_padding_consumed || self.insufficient_data
     }
 
+    #[inline(always)]
     fn clear_huffman_code_warning(&mut self) {
         self.corrupt_data = false;
         self.warned_bad_code = false;
     }
 
+    #[inline(always)]
     fn remaining_mcus_are_neutral(&self) -> bool {
         self.baseline
             && (self.insufficient_data || self.marker_padding_consumed)
