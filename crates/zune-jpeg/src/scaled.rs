@@ -31,6 +31,42 @@ pub(crate) struct ScaledDecodeState {
     complete: bool
 }
 
+/// Compatibility wrapper around [`JpegDecoder::decode_scaled_into`] for
+/// callers using the [`JpegDecoder::into_scaled`] API.
+pub struct ScaledJpegDecoder<T> {
+    decoder: JpegDecoder<T>,
+    scale:   JpegScale,
+    dims:    (usize, usize)
+}
+
+impl<T: ZByteReaderTrait> ScaledJpegDecoder<T> {
+    /// Decoded width and height, each rounded up from the coded dimensions.
+    pub fn dimensions(&self) -> (usize, usize) {
+        self.dims
+    }
+
+    /// Buffered publication bound in coded-pixel rows, not reduced rows.
+    #[must_use]
+    pub fn buffered_output_rows(&self) -> Option<usize> {
+        self.decoder.buffered_output_rows()
+    }
+
+    /// Required packed output bytes, or `None` if the size overflows.
+    pub fn output_buffer_size(&self) -> Option<usize> {
+        self.decoder.scaled_output_buffer_size(self.scale)
+    }
+
+    /// Make scan EOF recoverable rather than publishing best-effort output.
+    pub fn set_incremental_mode(&mut self, enabled: bool) {
+        self.decoder.set_incremental_mode(enabled);
+    }
+
+    /// Decode a complete reduced frame into packed pixels.
+    pub fn decode_into(&mut self, output: &mut [u8]) -> Result<(), DecodeErrors> {
+        self.decoder.decode_scaled_into(self.scale, output)
+    }
+}
+
 impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// Reduced width and height, each rounded up from the coded dimensions.
     ///
@@ -119,6 +155,24 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         self.progressive_displayed_scans = 0;
         self.scaled_output = Some(state);
         result
+    }
+
+    /// Backwards-compatible wrapper creating an owning [`ScaledJpegDecoder`].
+    pub fn into_scaled(mut self, scale: JpegScale) -> Result<ScaledJpegDecoder<T>, DecodeErrors> {
+        self.decode_headers()?;
+        self.ensure_scaled_encoding()?;
+        let output = ScaledOutput::new(&self, scale)?;
+        let dims = self.scaled_dimensions(scale).ok_or(Self::SCALED_OUTPUT_SIZE_ERROR)?;
+        self.scaled_output = Some(Box::new(ScaledDecodeState {
+            scale,
+            output,
+            complete: false
+        }));
+        Ok(ScaledJpegDecoder {
+            decoder: self,
+            scale,
+            dims
+        })
     }
 
     pub(crate) const SCALED_OUTPUT_SIZE_ERROR: DecodeErrors =
@@ -285,7 +339,6 @@ impl ScaledOutput {
             color_convert(
                 &core::array::from_fn(|index| rows[index].as_slice()),
                 decoder.color_convert_16,
-                decoder.color_convert_row,
                 decoder.input_colorspace,
                 output_colorspace,
                 row,
