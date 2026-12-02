@@ -162,7 +162,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         self.decode_headers()?;
         self.ensure_scaled_encoding()?;
         let output = ScaledOutput::new(&self, scale)?;
-        let dims = (output.width, output.height);
+        let dims = self.scaled_dimensions(scale).ok_or(Self::SCALED_OUTPUT_SIZE_ERROR)?;
         self.scaled_output = Some(Box::new(ScaledDecodeState {
             scale,
             output,
