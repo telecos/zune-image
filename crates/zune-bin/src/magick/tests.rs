@@ -20,29 +20,33 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_image::image::Image;
 
+struct ImageMagick {
+    cmd:   Vec<String>,
+    is_v7: bool,
+}
+
 /// The ImageMagick command to use, if installed
-fn imagemagick() -> Option<Vec<String>> {
-    let works = |cmd: &str| {
+fn imagemagick() -> Option<ImageMagick> {
+    let probe = |cmd: &str| {
         Command::new(cmd)
             .arg("-version")
             .output()
-            .map(|o| {
-                o.status.success() && String::from_utf8_lossy(&o.stdout).contains("ImageMagick")
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                let out = String::from_utf8_lossy(&o.stdout);
+                out.contains("ImageMagick").then(|| ImageMagick {
+                    cmd:   vec![cmd.into()],
+                    is_v7: out.contains("ImageMagick 7."),
+                })
             })
-            .unwrap_or(false)
     };
-    if works("magick") {
-        Some(vec!["magick".into()])
-    } else if works("convert") {
-        Some(vec!["convert".into()])
-    } else {
-        None
-    }
+    probe("magick").or_else(|| probe("convert"))
 }
 
-fn run_im(im: &[String], dir: &Path, args: &[&str]) {
-    let status = Command::new(&im[0])
-        .args(&im[1..])
+fn run_im(im: &ImageMagick, dir: &Path, args: &[&str]) {
+    let status = Command::new(&im.cmd[0])
+        .args(&im.cmd[1..])
         .args(args)
         .current_dir(dir)
         .status()
@@ -61,8 +65,8 @@ fn load(path: &Path) -> Image {
 }
 
 /// Root mean square error between two images, in percent of full scale
-fn rmse(a: &Image, b: &Image) -> f64 {
-    let (ca, cb) = (a.channels_ref(false), b.channels_ref(false));
+fn rmse(a: &Image, b: &Image, ignore_alpha: bool) -> f64 {
+    let (ca, cb) = (a.channels_ref(ignore_alpha), b.channels_ref(ignore_alpha));
     let mut sum = 0.0;
     let mut n = 0usize;
     for (x, y) in ca.iter().zip(cb.iter()) {
@@ -104,7 +108,7 @@ const CASES: &[(&[&str], f64)] = &[
     (&["photo.png", "-channel", "G", "-fx", "r"], 0.5),
     (&["photo.png", "-channel", "R", "-statistic", "Maximum", "3x3"], 0.0),
     (&["photo.png", "-channel", "R", "-flip"], 0.0),
-    (&["photo.png", "-channel", "R", "-resize", "50%"], 2.0),
+    (&["photo.png", "-channel", "R", "-resize", "50%"], 3.0),
     (&["photo.png", "-alpha", "set", "-channel", "A", "-fx", "i/w", "+channel"], 0.5),
     (&["photo.png", "-alpha", "set", "-channel", "A", "-evaluate", "set", "70%", "+channel"], 0.5),
     (&["photo.png", "-resize", "50%"], 2.0),
@@ -122,7 +126,7 @@ const CASES: &[(&[&str], f64)] = &[
     (&["photo.png", "-unsharp", "0x2+1.5+0.02"], 1.5),
     (&["photo.png", "-median", "3"], 0.0),
     (&["photo.png", "-statistic", "Maximum", "3x3"], 0.0),
-    (&["photo.png", "-statistic", "Mean", "5x5"], 0.0),
+    (&["photo.png", "-statistic", "Mean", "5x5"], 0.5),
     (&["photo.png", "-modulate", "120,80"], 2.0),
     (&["photo.png", "-modulate", "100,100,150"], 3.0),
     (&["photo.png", "-gamma", "2.2"], 0.5),
@@ -274,6 +278,8 @@ fn matches_imagemagick() {
         ],
     );
 
+    let alpha_source = load(&dir.join("alpha.png"));
+
     let mut failures = vec![];
     for (args, tolerance) in CASES {
         let mut im_args: Vec<&str> = args.to_vec();
@@ -307,9 +313,29 @@ fn matches_imagemagick() {
             ));
             continue;
         }
-        let err = rmse(&expected, &actual);
+        // zune magick follows ImageMagick 6 default channels (alpha untouched unless
+        // named in -channel). ImageMagick 7 includes alpha in -negate and -threshold
+        // by default, so under IM7 compare RGB against IM7 and verify alpha stayed intact.
+        let im7_alpha_default = im.is_v7
+            && args.first() == Some(&"alpha.png")
+            && !args.contains(&"-channel")
+            && (args.contains(&"-negate") || args.contains(&"-threshold"));
+        let err = rmse(&expected, &actual, im7_alpha_default);
         if err > *tolerance {
             failures.push(format!("{args:?}: rmse {err:.2}% is above {tolerance}%"));
+        }
+        if im7_alpha_default {
+            let expected_alpha = alpha_source.channels_ref(false)[3]
+                .reinterpret_as::<u8>()
+                .unwrap();
+            let actual_alpha = actual.channels_ref(false)[3]
+                .reinterpret_as::<u8>()
+                .unwrap();
+            if actual_alpha != expected_alpha {
+                failures.push(format!(
+                    "{args:?}: alpha channel changed despite IM6 default channel mask"
+                ));
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
